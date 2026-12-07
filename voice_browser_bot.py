@@ -45,7 +45,8 @@ from pipecat.services.kokoro.tts import KokoroTTSService
 
 # Automation modules
 import sheet_sync
-from recruiter_finder import RecruiterFinder
+from playwright_tools import PlaywrightBrowserSession
+from browser_agent import BrowserAgent
 from email_enricher import EmailEnricher
 from sheet_formatter import format_google_sheet
 
@@ -79,8 +80,9 @@ PARAKEET_TOKENS = "/home/nitya/.cache/pipecat/sherpa-parakeet/sherpa-onnx-nemo-p
 KOKORO_MODEL = "/home/nitya/.cache/pipecat/kokoro-onnx/kokoro-v1.0.onnx"
 KOKORO_VOICES = "/home/nitya/.cache/pipecat/kokoro-onnx/voices-v1.0.bin"
 
-# Global browser finder and email enricher instances
-finder = RecruiterFinder(headless=False)
+# Global persistent Playwright browser session, autonomous agent, and email enricher
+browser_session = PlaywrightBrowserSession(headless=False)
+browser_agent = BrowserAgent(browser=browser_session, headless=False, max_steps=18)
 enricher = EmailEnricher()
 
 
@@ -159,62 +161,39 @@ async def handle_list_companies(params: FunctionCallParams):
         await params.result_callback({"status": "error", "message": str(e)})
 
 
-async def handle_find_recruiters(params: FunctionCallParams):
-    """Automates headed browser to find recruiters on LinkedIn and syncs to sheet."""
-    company_name = params.arguments.get("company_name", "").strip()
-    logger.info(f"Executing tool: find_recruiters for '{company_name}'")
+async def handle_run_browser_task(params: FunctionCallParams):
+    """Runs an open-ended multi-step Playwright browser task using the live persistent browser."""
+    task = str(params.arguments.get("task", "")).strip()
+    logger.info(f"Executing tool: run_browser_task -> '{task}'")
+    if not task:
+        await params.result_callback({"status": "error", "message": "No browser task was provided."})
+        return
 
     try:
-        # Find matching company LinkedIn from Google Sheet
-        companies = await sheet_sync.get_companies()
-        target = None
-        for c in companies:
-            if c["name"].lower() == company_name.lower():
-                target = c
-                break
-
-        if not target:
-            # Fallback to fuzzy match
-            for c in companies:
-                if company_name.lower() in c["name"].lower() or c["name"].lower() in company_name.lower():
-                    target = c
-                    break
-
-        if not target:
-            await params.result_callback({
-                "status": "not_found",
-                "message": f"Company '{company_name}' was not found in the Google Sheet.",
-            })
-            return
-
-        # Execute browser automation
-        results = await finder.find_recruiters(
-            company_name=target["name"],
-            company_linkedin=target["linkedin"],
-            max_to_add=2,
-            auto_sync_sheet=True,
+        result = await browser_agent.run_task(task)
+        logger.info(
+            f"Browser task finished ({result.get('status')}, {result.get('steps_used')} steps) at {result.get('current_url')}"
         )
-
-        if not results:
-            await params.result_callback({
-                "status": "success",
-                "message": f"Searched LinkedIn for {target['name']}, but no new recruiters or engineers were found beyond those already recorded.",
-                "found_count": 0,
-            })
-        else:
-            descriptions = [f"{r['people']} ({r['role']})" for r in results]
-            categories = list(set(r.get("category", "Recruiter") for r in results))
-            cat_desc = "recruiter(s)" if "Recruiter" in categories and len(categories) == 1 else "engineer(s)/contact(s)"
-            await params.result_callback({
-                "status": "success",
-                "company": target["name"],
-                "new_contacts": descriptions,
-                "found_count": len(results),
-                "message": f"Found and added {len(results)} {cat_desc} for {target['name']}: {', '.join(descriptions)}. Updated your Google Sheet.",
-            })
-
+        await params.result_callback(result)
     except Exception as e:
-        logger.error(f"Error finding recruiters: {e}")
+        logger.exception(f"Error executing browser task: {e}")
+        await params.result_callback({"status": "error", "message": str(e)})
+
+
+async def handle_get_current_browser_page(params: FunctionCallParams):
+    """Returns a quick read-only snapshot of the currently open browser tab."""
+    logger.info("Executing tool: get_current_browser_page")
+    try:
+        state = await browser_session.get_page_state(max_text_chars=2500)
+        await params.result_callback({
+            "status": "success",
+            "url": state.get("url", ""),
+            "title": state.get("title", ""),
+            "tabs": state.get("tabs", []),
+            "visible_text_preview": state.get("page_text", ""),
+        })
+    except Exception as e:
+        logger.error(f"Error reading current browser page: {e}")
         await params.result_callback({"status": "error", "message": str(e)})
 
 
@@ -288,21 +267,34 @@ async def main():
     # Tool Schemas for LLM
     tools = [
         FunctionSchema(
-            name="list_companies",
-            description="Returns the names of all companies tracked in the user's Google Sheet.",
+            name="run_browser_task",
+            description=(
+                "Controls the live Playwright Chromium browser to perform any multi-step web task just like a human: "
+                "searching the web, navigating to any URL, clicking buttons or links, filling forms, selecting dropdowns, "
+                "scrolling, switching tabs, reading pages, finding people/recruiters on LinkedIn, and reading or updating the Google Sheet."
+            ),
+            properties={
+                "task": {
+                    "type": "string",
+                    "description": (
+                        "Clear natural-language description of what to do or check in the browser, "
+                        "including any follow-up actions on the currently open page."
+                    ),
+                }
+            },
+            required=["task"],
+        ),
+        FunctionSchema(
+            name="get_current_browser_page",
+            description="Quickly checks the current browser URL, page title, open tabs, and visible text without performing any clicks.",
             properties={},
             required=[],
         ),
         FunctionSchema(
-            name="find_recruiters",
-            description="Opens the visible browser, searches LinkedIn for recruiters (or falls back to AI engineers, full stack engineers, or backend engineers if recruiters are unavailable) at a specific company, extracts their details, and adds them to the Google Sheet.",
-            properties={
-                "company_name": {
-                    "type": "string",
-                    "description": "Name of the company, e.g. Flexiple, DwellFi",
-                }
-            },
-            required=["company_name"],
+            name="list_companies",
+            description="Returns the names of all companies tracked in the user's Google Sheet.",
+            properties={},
+            required=[],
         ),
         FunctionSchema(
             name="enrich_missing_emails",
@@ -320,12 +312,15 @@ async def main():
 
     # Context & System Prompt
     system_prompt = (
-        "You are an intelligent voice assistant that can control a live web browser and update the user's Google Sheet.\n"
-        "When the user asks about tracked companies, use the list_companies tool.\n"
-        "When the user asks to find or scrape recruiters for a company (e.g. 'find recruiters for DwellFi'), use the find_recruiters tool.\n"
-        "When the user asks to find, enrich, or verify missing emails (e.g. 'find missing emails' or 'verify emails'), use the enrich_missing_emails tool.\n"
-        "When the user asks to format, clean up, or organize the Google Sheet (e.g. 'format the sheet' or 'clean the layout'), use the format_sheet tool.\n"
-        "Always reply in 1 or 2 concise, conversational spoken sentences. Never use markdown, bullet points, asterisks, or URLs."
+        "You are an intelligent voice assistant controlling a live Chromium web browser via Playwright and managing the user's Google Sheet.\n"
+        "For ANY web browsing, searching, clicking, form-filling, exploring, reading websites, or multi-step browser tasks "
+        "(such as searching Google, opening sites, checking job openings, clicking links, scrolling, or finding recruiters on LinkedIn), "
+        "use the run_browser_task tool with a clear task description.\n"
+        "The browser stays open across turns, so follow-up requests like 'click the second link', 'scroll down', or 'fill out that form' "
+        "should also be sent to run_browser_task.\n"
+        "Use get_current_browser_page when the user just asks what page is currently open.\n"
+        "Use list_companies, enrich_missing_emails, or format_sheet for quick Google Sheet operations.\n"
+        "Always reply in 1 to 3 concise, conversational spoken sentences. Never use markdown, bullet points, asterisks, or raw URLs unless asked."
     )
 
     context = LLMContext(
@@ -345,14 +340,19 @@ async def main():
         model=os.getenv("OPENAI_MODEL", "combo/smart-fallback"),
     )
 
-    # Register tool handlers with 180s allowance and immunity to interruptions
-    llm.register_function("list_companies", handle_list_companies, timeout_secs=15.0)
+    # Register tool handlers with generous timeouts and interruption immunity for multi-step browser tasks
     llm.register_function(
-        "find_recruiters",
-        handle_find_recruiters,
+        "run_browser_task",
+        handle_run_browser_task,
         cancel_on_interruption=False,
-        timeout_secs=180.0,
+        timeout_secs=240.0,
     )
+    llm.register_function(
+        "get_current_browser_page",
+        handle_get_current_browser_page,
+        timeout_secs=15.0,
+    )
+    llm.register_function("list_companies", handle_list_companies, timeout_secs=15.0)
     llm.register_function(
         "enrich_missing_emails",
         handle_enrich_missing_emails,
@@ -389,13 +389,13 @@ async def main():
     runner = PipelineRunner()
 
     print("\n" + "=" * 65)
-    print(">>> VOICE BOT WITH LIVE BROWSER AUTOMATION IS READY <<<")
+    print(">>> VOICE BOT WITH PLAYWRIGHT BROWSER AUTOMATION IS READY <<<")
     print("Commands you can speak into your microphone:")
-    print("  • 'What companies are in my sheet?'")
-    print("  • 'Find recruiters for Flexiple'")
-    print("  • 'Find recruiters for DwellFi'")
-    print("  • 'Find missing emails'")
-    print("  • 'Format my sheet'")
+    print("  • 'Search Google for latest AI agent frameworks'")
+    print("  • 'Go to Hacker News and tell me the top three stories'")
+    print("  • 'Click the second link and summarize it'")
+    print("  • 'Go to DwellFi LinkedIn, find recruiters, and add them to my sheet'")
+    print("  • 'What companies are in my sheet?' / 'Format my sheet'")
     print("=" * 65 + "\n")
 
     try:
@@ -403,7 +403,7 @@ async def main():
     except (asyncio.CancelledError, KeyboardInterrupt):
         logger.info("Shutdown initiated.")
     finally:
-        await finder.close()
+        await browser_session.close()
 
 
 if __name__ == "__main__":
